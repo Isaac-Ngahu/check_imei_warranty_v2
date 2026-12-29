@@ -91,6 +91,17 @@ MAX_WORKERS = 8 if CHECK_MODE == "api" else 5
 # Pause after each saved result, per worker, to stay gentle on Carlcare.
 PACING_SECONDS = 0.5 if CHECK_MODE == "api" else 2
 
+# In API mode, check an IMEI in Chrome when the API fails for it (network
+# error, HTTP error or an answer the app does not recognize). Rate limits
+# are not sent to Chrome: the page calls the same service, so they go to the
+# rate-limit retry instead. Set BROWSER_FALLBACK=0 to turn this off.
+BROWSER_FALLBACK = os.environ.get("BROWSER_FALLBACK", "1").strip() != "0"
+
+# Most Chrome browsers open at once, in either mode. API mode runs more
+# workers than this, so fallback browsers wait for a free slot.
+MAX_BROWSERS = 5
+browser_slots = threading.BoundedSemaphore(MAX_BROWSERS)
+
 CARLCARE_API_BASE = "https://service.carlcare.com/CarlcareClient/electronic-card"
 
 # Carlcare's page signs each request with this value, which is part of its
@@ -764,6 +775,32 @@ def process_chunk(job_id, imeis):
                 pass
 
             driver = None
+            browser_slots.release()
+
+    def open_browser(imei):
+        """
+        Start Chrome once a browser slot is free.
+        Returns False if the job is stopped while waiting.
+        """
+
+        nonlocal driver
+
+        while not browser_slots.acquire(timeout=1):
+            if stop_event.is_set():
+                return False
+
+        print(
+            f"[BROWSER START] Creating browser "
+            f"for IMEI {imei}"
+        )
+
+        try:
+            driver = create_browser()
+        except Exception:
+            browser_slots.release()
+            raise
+
+        return True
 
     def check_with_browser_recovery(imei):
         """
@@ -777,20 +814,35 @@ def process_chunk(job_id, imeis):
             return "Stopped"
 
         if CHECK_MODE == "api":
-            # No browser: network errors go to the retry queue as usual.
-            return check_imei_api(imei)
+            try:
+                status = check_imei_api(imei)
+                if status != "Unknown":
+                    return status
+                reason = "unexpected answer"
+
+            except RateLimitedError:
+                raise
+
+            except Exception as exc:
+                if not BROWSER_FALLBACK:
+                    raise
+                reason = str(exc)
+
+            if not BROWSER_FALLBACK:
+                return status
+
+            print(
+                f"[API FALLBACK] IMEI={imei}, Reason={reason}. "
+                f"Checking in the browser."
+            )
 
         for browser_attempt in range(1, 3):
             if stop_event.is_set():
                 return "Stopped"
 
             try:
-                if driver is None:
-                    print(
-                        f"[BROWSER START] Creating browser "
-                        f"for IMEI {imei}"
-                    )
-                    driver = create_browser()
+                if driver is None and not open_browser(imei):
+                    return "Stopped"
 
                 status = check_imei(driver, imei)
                 return status
