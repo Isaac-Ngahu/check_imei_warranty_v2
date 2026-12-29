@@ -24,13 +24,27 @@ from flask import Flask, jsonify, request, send_file,render_template
 import traceback
 # ---------------- CONFIGURATION ----------------
 
+# Which Carlcare country site to search: "sa_en" for Saudi Arabia, "ke_en"
+# for Kenya. Set the CARLCARE_SITE environment variable to switch.
+CARLCARE_SITE = os.environ.get("CARLCARE_SITE", "sa_en")
+
 SEARCH_URL = (
-    "https://www.carlcare.com/sa_en/warranty-check/"
+    f"https://www.carlcare.com/{CARLCARE_SITE}/warranty-check/"
 )
 
 RESULT_URL = (
-    "https://www.carlcare.com/sa_en/warranty-check/warranty/show/"
+    f"https://www.carlcare.com/{CARLCARE_SITE}/warranty-check/warranty/show/"
 )
+
+# Carlcare answers that are final for an IMEI: searching again gives the
+# same answer, so the status is saved instead of retried. The key is a
+# lowercase piece of Carlcare's message; the value is the status saved.
+FINAL_SITE_MESSAGES = {
+    # The phone belongs to a different country from the site being searched.
+    "shipped from other countries": "Shipped from another country",
+    # Carlcare will not show warranty for this IMEI on the site.
+    "contact the sales dealer": "Contact sales dealer",
+}
 
 BASE_DIR = Path(__file__).resolve().parent
 IMEI_FILE = BASE_DIR / "imeis.txt"
@@ -53,6 +67,9 @@ import threading
 import uuid
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json as json_lib
+import urllib3
 from flask import Flask, jsonify, request,json
 
 # ---------------- API / WORKER CONFIGURATION ----------------
@@ -61,7 +78,34 @@ app = Flask(__name__)
 
 
 MAX_RETRIES = 3
-MAX_WORKERS = 5
+
+# How IMEIs are checked: "api" asks Carlcare's warranty service directly (the
+# same two requests its page makes, no browser); "browser" drives Chrome
+# through the page. Set the CHECK_MODE environment variable to switch.
+CHECK_MODE = os.environ.get("CHECK_MODE", "api").strip().lower()
+
+# Workers checking IMEIs at once. API workers need no browser, so more fit
+# in the same memory; each browser worker runs its own Chrome.
+MAX_WORKERS = 8 if CHECK_MODE == "api" else 5
+
+# Pause after each saved result, per worker, to stay gentle on Carlcare.
+PACING_SECONDS = 0.5 if CHECK_MODE == "api" else 2
+
+CARLCARE_API_BASE = "https://service.carlcare.com/CarlcareClient/electronic-card"
+
+# Carlcare's page signs each request with this value, which is part of its
+# own public JavaScript.
+CARLCARE_SIGN_PREFIX = "0B3CBF31B8098DC9FAC88B34CEE566CB"
+
+# Mobile country code the page sends for each site; other sites send "000".
+CARLCARE_SITE_MCC = {"ke_en": 639, "ng_en": 621, "pk_en": 410, "sa_en": 420}
+
+# Shared connections, reused between requests to save a TLS handshake each.
+carlcare_http = urllib3.PoolManager(
+    maxsize=MAX_WORKERS,
+    retries=False,
+    timeout=urllib3.Timeout(connect=10, read=20),
+)
 
 # Only allow one submitted batch to run at a time.
 job_semaphore = threading.Semaphore(1)
@@ -729,6 +773,13 @@ def process_chunk(job_id, imeis):
 
         nonlocal driver
 
+        if stop_event.is_set():
+            return "Stopped"
+
+        if CHECK_MODE == "api":
+            # No browser: network errors go to the retry queue as usual.
+            return check_imei_api(imei)
+
         for browser_attempt in range(1, 3):
             if stop_event.is_set():
                 return "Stopped"
@@ -798,9 +849,11 @@ def process_chunk(job_id, imeis):
                 job["errors"]
             )
 
+            done = f"{job['completed']}/{job.get('total', '?')}"
+
         print(
             f"[FINAL RESULT] IMEI={imei}, "
-            f"Status={status}"
+            f"Status={status}, Done={done}"
         )
 
     try:
@@ -819,7 +872,14 @@ def process_chunk(job_id, imeis):
                 print("[WORKER] Stop requested.")
                 break
 
-            print(f"[WORKER] Processing IMEI {imei}")
+            # Count across all workers, so the log shows how far the
+            # whole job has got.
+            with jobs_lock:
+                job = jobs[job_id]
+                job["started"] = job.get("started", 0) + 1
+                position = f"{job['started']}/{job.get('total', '?')}"
+
+            print(f"[WORKER] Processing IMEI {imei} ({position})")
 
             try:
                 status = check_with_browser_recovery(imei)
@@ -874,7 +934,7 @@ def process_chunk(job_id, imeis):
             save_final_result(imei, status)
 
             if not stop_event.is_set():
-                stop_event.wait(2)
+                stop_event.wait(PACING_SECONDS)
 
         # ---------------------------------
         # PASS 2: RETRY TEMPORARY FAILURES
@@ -1822,6 +1882,103 @@ def create_browser():
 
 # 
 
+
+
+def carlcare_api_request(method, path, params):
+    """
+    Send one request to Carlcare's warranty service the way its page does,
+    and return the JSON answer.
+
+    Raises RateLimitedError when Carlcare refuses for load, and any other
+    error (network, bad answer) so the IMEI goes to the retry queue.
+    """
+    # The page signs GET requests with their values in key order, and POST
+    # requests with no values.
+    signed_values = (
+        [] if method == "POST"
+        else [str(params[key]) for key in sorted(params)]
+    )
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.carlcare.com",
+        "Referer": SEARCH_URL,
+        "sign": hashlib.md5(
+            (CARLCARE_SIGN_PREFIX + ",".join(signed_values)).encode("utf-8")
+        ).hexdigest(),
+    }
+    url = f"{CARLCARE_API_BASE}/{path}"
+
+    if method == "POST":
+        headers["Content-Type"] = "application/json;charset=UTF-8"
+        response = carlcare_http.request(
+            "POST", url, body=json_lib.dumps(params).encode("utf-8"),
+            headers=headers,
+        )
+    else:
+        response = carlcare_http.request(
+            "GET", url, fields=params, headers=headers
+        )
+
+    if response.status in (403, 429, 503):
+        raise RateLimitedError(f"Carlcare answered HTTP {response.status}")
+
+    if response.status != 200:
+        raise RuntimeError(
+            f"Carlcare answered HTTP {response.status}: "
+            f"{response.data[:200]!r}"
+        )
+
+    return json_lib.loads(response.data)
+
+
+def check_imei_api(imei):
+    """
+    Check an IMEI through Carlcare's warranty service, without a browser.
+    Gives the same answer the warranty-check page would show.
+    """
+    pre_check = carlcare_api_request(
+        "POST",
+        "check-collude-url",
+        {"mcc": CARLCARE_SITE_MCC.get(CARLCARE_SITE, "000"), "imei": imei},
+    )
+    code = pre_check.get("code")
+
+    # The page stops here unless the pre-check says 1.
+    if code == 2:
+        status = FINAL_SITE_MESSAGES["shipped from other countries"]
+    elif code == 3:
+        status = FINAL_SITE_MESSAGES["contact the sales dealer"]
+    elif code != 1:
+        print(f"[API UNEXPECTED] IMEI={imei}, Pre-check={pre_check}")
+        return "Unknown"
+    else:
+        warranty = carlcare_api_request(
+            "GET", "check-extended_warranty-web", {"imei": imei}
+        )
+        warranty_status = warranty.get("status")
+
+        if warranty_status == 3:
+            # Like the page: under warranty while the end date is in the
+            # future (the page reads the date as midnight UTC).
+            expiry = str(warranty.get("warrantyDuration") or "")[:10]
+            try:
+                end = datetime.strptime(expiry, "%Y-%m-%d").date()
+            except ValueError:
+                print(f"[API UNEXPECTED] IMEI={imei}, Warranty={warranty}")
+                return "Unknown"
+            today = datetime.now(ZoneInfo("UTC")).date()
+            status = "Under warranty" if end > today else "Out of warranty"
+        elif warranty_status == 2:
+            status = "Device activation is in progress"
+        elif warranty_status == 1:
+            status = "Activation pending (warranty after 24 hours)"
+        else:
+            print(f"[API UNEXPECTED] IMEI={imei}, Warranty={warranty}")
+            return "Unknown"
+
+    print(f"[RESULT] IMEI={imei}, Status={status}")
+    return status
 
 
 def check_imei(driver, imei):
