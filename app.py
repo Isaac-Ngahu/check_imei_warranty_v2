@@ -1441,18 +1441,13 @@ def get_warranty_job(job_id):
 
     print("job status",result["status"])
 
-    if result["status"].lower() in ['queued',"running"]:
-        return jsonify({
-        **result,
-        "active_csv": str(active_csv),
-        "results_csv": str(results_csv)
-        }),200
-    
+    # Finished jobs are still valid jobs: always answer 200 so the page
+    # can show their final status instead of treating them as missing.
     return jsonify({
         **result,
         "active_csv": str(active_csv),
         "results_csv": str(results_csv)
-        }),202
+        }), 200
     
 
 
