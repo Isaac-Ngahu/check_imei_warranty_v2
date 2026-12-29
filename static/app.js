@@ -49,6 +49,7 @@ function getNormalizedImeis() {
 function clearSavedJobId() {
     localStorage.removeItem(STORAGE_KEY);
     currentJobId = null;
+    setSubmitJobRunning(false);
     renderJobId();
 }
 
@@ -377,6 +378,12 @@ function renderJobId() {
 }
 
 
+function setSubmitJobRunning(isRunning) {
+    submitBtn.classList.toggle("job-running", isRunning);
+    submitBtn.title = isRunning ? "A warranty check job is currently running" : "";
+}
+
+
 function renderJobStatus(job) {
     const total = Number(job.total || 0);
     const completed = Number(job.completed || 0);
@@ -397,6 +404,8 @@ function renderJobStatus(job) {
     ].includes(status);
 
     const isStopping = status === "stopping";
+
+    setSubmitJobRunning(!terminal);
 
     document.getElementById("jobStatus").textContent =
         isStopping ? "Stopping..." : status.replaceAll("_", " ");
@@ -492,6 +501,7 @@ async function refreshJobStatus() {
         if (!response.ok) {
             if (response.status === 404 || response.status === 409) {
                 stopPolling();
+                setSubmitJobRunning(false);
 
                 setMessage(
                     "jobMessage",

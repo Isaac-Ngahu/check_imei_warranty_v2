@@ -228,6 +228,14 @@ textarea:focus {
     background: #2546b5;
 }
 
+.primary.job-running {
+    background: #d92d20;
+}
+
+.primary.job-running:hover:not(:disabled) {
+    background: #b42318;
+}
+
 .secondary {
     color: #344054;
     background: white;
